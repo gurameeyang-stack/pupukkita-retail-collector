@@ -269,7 +269,7 @@ def parse_search_answer(answers):
 
 
 def fetch_rows(session, keyword, query, deadline=None, attempts=DEFAULT_ATTEMPTS):
-    """One Tokopedia search call. Retries on transport, 5xx HTTP, GraphQL errors or a block."""
+    """One Tokopedia search call. Retries on transport, 5xx HTTP reply, GraphQL errors or a block."""
     last = 'waktu habis'
     body = [{
         'operationName': OPERATION,
