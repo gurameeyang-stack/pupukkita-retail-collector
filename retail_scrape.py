@@ -125,7 +125,7 @@ class BlockedError(RuntimeError):
 
 
 class UpstreamError(RuntimeError):
-    """Transport failure, 5xx, or a GraphQL error answer."""
+    """Transport failure, 5xx HTTP reply, or a GraphQL error answer."""
 
 
 def load_env():
