@@ -184,10 +184,15 @@ def fetch_page(session, url, deadline=None, attempts=DEFAULT_ATTEMPTS):
     """Fetch one search page. Stop early when the time budget is used up."""
     last = 'time budget habis'
     for i in range(1, attempts + 1):
-        if deadline is not None and time.monotonic() >= deadline:
-            break
+        timeout_ms = PAGE_TIMEOUT_MS
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 5:
+                break
+            # Do not let one page run past the time budget.
+            timeout_ms = int(min(PAGE_TIMEOUT_MS, max(5000, left * 1000)))
         try:
-            return session.fetch(url, wait_selector=CARD_SELECTOR, timeout=PAGE_TIMEOUT_MS)
+            return session.fetch(url, wait_selector=CARD_SELECTOR, timeout=timeout_ms)
         except Exception as err:  # noqa: BLE001 - timeout, blocked page, network
             last = err
             print('  attempt %d/%d failed: %s' % (i, attempts, str(err)[:200]), flush=True)
@@ -242,9 +247,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     env = load_env()
-    base = env.get('PUPUKKITA_BASE') or DEFAULT_BASE
+    base = (env.get('PUPUKKITA_BASE') or DEFAULT_BASE).strip().rstrip('/')
     key = env.get('PUPUKKITA_ADMIN_KEY', '')
-    delay = max(1.0, args.delay)
+    # The key is sent in a header, so never send it over plain HTTP.
+    parts = urllib.parse.urlsplit(base)
+    if parts.scheme != 'https' or not parts.netloc:
+        print('PUPUKKITA_BASE harus berupa URL https://', file=sys.stderr)
+        return 1
+    delay = max(1.0, min(30.0, args.delay))
+    max_items = max(1, min(60, args.max_items))
+    time_budget = max(0, min(1200, args.time_budget))
 
     products = PRODUCTS
     if args.products:
@@ -271,7 +283,7 @@ def main(argv=None):
     raw_results = {}
     failures = []
     skipped = []
-    deadline = time.monotonic() + args.time_budget if args.time_budget > 0 else None
+    deadline = time.monotonic() + time_budget if time_budget > 0 else None
 
     # One headless browser for all products. retries=1 because fetch_page does
     # its own retries; disable_resources skips images, fonts, CSS and media.
@@ -304,7 +316,7 @@ def main(argv=None):
                 print('  gagal ambil halaman: %s' % err)
                 failures.append(pid)
                 continue
-            prices = collect_prices(page, tokens, args.max_items)
+            prices = collect_prices(page, tokens, max_items)
             if not prices:
                 print('  tidak ada listing dengan berat yang cocok (diblokir atau hasil kosong)')
                 failures.append(pid)
