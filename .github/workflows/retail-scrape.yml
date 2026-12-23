@@ -32,15 +32,19 @@ jobs:
     timeout-minutes: 15   # hard limit of the ubuntu-slim runner
     env:
       PUPUKKITA_BASE: ${{ vars.PUPUKKITA_BASE || 'https://www.pupukkita.web.id' }}
-      PUPUKKITA_ADMIN_KEY: ${{ secrets.PUPUKKITA_ADMIN_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned to commit SHAs so an upstream tag change cannot run new code.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Check trigger
         id: gate
         env:
           EVENT: ${{ github.event_name }}
           SCHEDULE: ${{ github.event.schedule }}
+          # The ingest key is passed only to the steps that need it.
+          PUPUKKITA_ADMIN_KEY: ${{ secrets.PUPUKKITA_ADMIN_KEY }}
         run: |
           set -euo pipefail
           run=true
@@ -49,14 +53,14 @@ jobs:
               echo "::error::Secret PUPUKKITA_ADMIN_KEY is not set"
               exit 1
             fi
-            resp=$(curl -fsS --max-time 20 --retry 2 --retry-delay 3 \
+            resp=$(curl -fsS --max-time 20 --retry 3 --retry-delay 3 --retry-all-errors \
               -H "x-admin-key: $PUPUKKITA_ADMIN_KEY" \
               "$PUPUKKITA_BASE/api/scrape/trigger")
             echo "trigger: $resp"
-            run=$(printf '%s' "$resp" | jq -r '.run // false')
+            run=$(printf '%s' "$resp" | jq -r 'if .run == true then "true" else "false" end')
           elif [ -n "${PUPUKKITA_ADMIN_KEY:-}" ]; then
             # Weekly or manual run: clear a pending button flag so it does not run twice.
-            curl -fsS --max-time 20 -H "x-admin-key: $PUPUKKITA_ADMIN_KEY" \
+            curl -fsS --max-time 20 --retry 2 --retry-delay 3 -H "x-admin-key: $PUPUKKITA_ADMIN_KEY" \
               "$PUPUKKITA_BASE/api/scrape/trigger" >/dev/null || true
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
@@ -65,14 +69,14 @@ jobs:
         if: steps.gate.outputs.run != 'true'
         run: echo "No admin request. Nothing to do."
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         if: steps.gate.outputs.run == 'true'
         with:
           python-version: '3.12'
 
       - name: Cache pip
         if: steps.gate.outputs.run == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/pip
           key: pip-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
@@ -80,7 +84,7 @@ jobs:
 
       - name: Cache Playwright browser
         if: steps.gate.outputs.run == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/ms-playwright
           key: ms-playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
@@ -98,6 +102,7 @@ jobs:
       - name: Run retail scraper
         if: steps.gate.outputs.run == 'true'
         env:
+          PUPUKKITA_ADMIN_KEY: ${{ secrets.PUPUKKITA_ADMIN_KEY }}
           PRODUCTS: ${{ inputs.products }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
