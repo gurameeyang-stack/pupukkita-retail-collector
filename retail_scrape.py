@@ -330,7 +330,7 @@ def post_ingest(base, key, points, raw_results, failures, skipped=None, session=
     skipped = skipped or []
     detail = '%d produk ok, %d gagal' % (len(points), len(failures))
     if skipped:
-        detail += ', %d dilewati' % len(skipped)
+        detail += ', %d dilewasi' % len(skipped)
     body = {
         'target': 'retail',
         'source': SOURCE,
