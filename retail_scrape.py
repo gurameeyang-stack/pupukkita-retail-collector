@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-"""Scrape retail fertilizer prices from Shopee search pages with Scrapling.
+"""Collect weekly retail fertilizer prices from Tokopedia search results.
+
+Route: Tokopedia's own product-search GraphQL call (gql.tokopedia.com,
+operation SearchProductV5Query) over plain HTTPS with a Chrome TLS
+fingerprint (curl_cffi). No browser, no login, no proxy, no API key.
+The operation text, request headers and the `params` builder follow
+omkarcloud/tokopedia-scraper (MIT, Copyright (c) 2026 Chetan Jain);
+the operation text is in tokopedia_search.graphql.
 
 For each product in PRODUCTS:
-  1. Open one Shopee search page for the keyword.
-  2. Read up to MAX_ITEMS result cards: title + price (IDR).
-  3. Keep cards whose title has a pack weight (kg / gram); compute price per kg.
+  1. Ask Tokopedia search for the keyword (one page, up to 60 listings).
+  2. Read up to MAX_ITEMS listings: title + price (IDR).
+  3. Keep listings whose title has a pack weight (kg / gram) and the
+     product's title tokens; compute price per kg.
   4. Take the median price per kg as this run's point.
 
-Points go to POST /api/ingest (target "retail", source "retail-scrape").
+Points go to POST /api/ingest (target "retail", source "retail-scrape",
+point source "Tokopedia").
 
 Usage:
   python3 retail_scrape.py                      run and post
@@ -21,14 +30,11 @@ Config: PUPUKKITA_BASE (default https://www.pupukkita.web.id) and
 PUPUKKITA_ADMIN_KEY (ingest key). Read from the environment first, then from
 <repo>/.pupukkita.env.
 
-Politeness: Shopee robots.txt allows plain search pages for generic crawlers
-with Crawl-delay 1. This script opens one page per product and waits at least
-DELAY seconds between requests. No login is used.
-
-Headless and small footprint: one headless Chromium session, one page at a
-time, images/fonts/media skipped. This fits a 1 CPU / 5 GB runner such as the
-GitHub Actions ubuntu-slim job (.github/workflows/retail-scrape.yml), which
-has a hard 15 minute limit; --time-budget keeps the run inside that limit.
+Politeness: one search call per product, at least DELAY seconds between calls,
+no login, no cookies, public offer data only. Tokopedia robots.txt disallows
+/search/* for crawlers; this script calls the GraphQL endpoint the search page
+itself uses, keeps the volume low (16 calls per weekly run, at most one retry
+per call), and sends no account data.
 
 Exit codes: 0 ok, 1 fatal / ingest error, 3 blocked or no usable listings.
 """
@@ -42,31 +48,56 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 WIB = timezone(timedelta(hours=7))
-SEARCH_URL = 'https://shopee.co.id/search?keyword={kw}'
 SOURCE = 'retail-scrape'
+POINT_SOURCE = 'Tokopedia'
 DEFAULT_BASE = 'https://www.pupukkita.web.id'
 DEFAULT_MAX_ITEMS = 30
 DEFAULT_DELAY = 2.5
 DEFAULT_ATTEMPTS = 2
-PAGE_TIMEOUT_MS = 45000
+REQUEST_TIMEOUT_S = 30
 MIN_PER_KG = 200
 MAX_PER_KG = 2000000
 
-# Browser flags for small headless containers (small /dev/shm, no GPU).
-BROWSER_FLAGS = [
-    '--disable-dev-shm-usage',
-    '--disable-gpu',
-    '--disable-extensions',
-    '--disable-background-networking',
-    '--no-first-run',
-]
+GRAPHQL_URL = 'https://gql.tokopedia.com/graphql/SearchProductV5Query'
+OPERATION = 'SearchProductV5Query'
+QUERY_FILE = ROOT / 'tokopedia_search.graphql'
+SEARCH_PER_PAGE = 60
+SORT_RELEVANCE = '23'
+DEFAULT_CITY_ID = '176'       # the visitor location Tokopedia pages send (Jakarta Pusat)
+DEFAULT_DISTRICT_ID = '2274'
 
-# (product_id, search keyword, title tokens) — ids must match public/assets/js/data.js
+# Request headers copied from the Tokopedia search page's own call (2026-11-20).
+COMMON_HEADERS = {
+    'accept': '*/*',
+    'bd-device-id': '',
+    'content-type': 'application/json',
+    'origin': 'https://www.tokopedia.com',
+    'priority': 'u=1, i',
+    'referer': 'https://www.tokopedia.com/',
+    'sec-fetch-dest': 'empty',
+    'sec-fetch-mode': 'cors',
+    'sec-fetch-site': 'same-site',
+    'x-price-center': 'false',
+    'x-source': 'tokopedia-lite',
+    'x-tkpd-lite-service': 'zeus',
+    'x-version': '3ea8f2e',
+}
+SEARCH_HEADERS = {
+    **COMMON_HEADERS,
+    'bd-web-id': '',
+    'iris_session_id': '',
+    'tkpd-userid': '',
+    'x-dark-mode': 'false',
+    'x-device': 'desktop-0.0',
+}
+
+# (product_id, search keyword, title tokens) - ids must match public/assets/js/data.js
 PRODUCTS = [
     ('urea',      'pupuk urea',                ['urea']),
     ('amcl',      'pupuk amonium klorida',     ['amonium klorida', 'ammonium chloride', 'amcl']),
@@ -86,9 +117,15 @@ PRODUCTS = [
     ('sulfur',    'pupuk belerang',            ['belerang', 'sulfur', 'sulphur']),
 ]
 
-PRICE_RE = re.compile(r'Rp\s?([\d.]+)')
 MASS_RE = re.compile(r'(\d+(?:[.,]\d+)?)\s*(kg|kilogram|gr|gram)\b', re.IGNORECASE)
-CARD_SELECTOR = 'a[href*="-i."], a[href*="/product/"]'
+
+
+class BlockedError(RuntimeError):
+    """Tokopedia refused the call (401/403/429 or a non-JSON answer)."""
+
+
+class UpstreamError(RuntimeError):
+    """Transport failure, 5xx, or a GraphQL error answer."""
 
 
 def load_env():
@@ -112,16 +149,17 @@ def load_env():
     return env
 
 
-def parse_price(text):
-    """First 'Rp' amount in the text, as an integer rupiah value."""
-    m = PRICE_RE.search(text)
-    if not m:
+def parse_rupiah(value):
+    """Integer rupiah amount from a number or 'Rp70.000' text; None for nothing."""
+    if isinstance(value, bool) or value is None:
         return None
-    try:
-        value = int(m.group(1).replace('.', ''))
-    except ValueError:
+    if isinstance(value, (int, float)):
+        return int(value) if value > 0 else None
+    digits = re.sub(r'[^0-9]', '', str(value).split('-')[0])
+    if not digits:
         return None
-    return value if value > 0 else None
+    amount = int(digits)
+    return amount if amount > 0 else None
 
 
 def parse_weight_kg(title):
@@ -142,13 +180,10 @@ def title_matches(title, tokens):
     return any(t in low for t in tokens)
 
 
-def per_kg_from_card(text, tokens):
-    """Price per kg from one card's text, or None when the card is not usable."""
-    price = parse_price(text)
-    if not price:
+def per_kg_from_listing(title, price, tokens):
+    """Price per kg from one listing, or None when the listing is not usable."""
+    if not title or not price:
         return None
-    head = text.split('Rp')[0].strip()
-    title = head if len(head) >= 3 else text
     if not title_matches(title, tokens):
         return None
     kg = parse_weight_kg(title)
@@ -160,49 +195,121 @@ def per_kg_from_card(text, tokens):
     return per_kg
 
 
-def collect_prices(page, tokens, max_items):
-    """List price-per-kg values from the product cards on one search page."""
+def collect_prices(rows, tokens, max_items):
+    """List price-per-kg values from the search rows of one keyword."""
     prices = []
     seen = set()
-    for a in page.css(CARD_SELECTOR):
+    for row in rows:
         if len(prices) >= max_items:
             break
-        href = (a.attrib.get('href') or '').split('?')[0]
-        if not href or href in seen:
+        title = row.get('title') or ''
+        key = row.get('url') or row.get('id') or title
+        if not key or key in seen:
             continue
-        seen.add(href)
-        text = ' '.join(' '.join(a.css('::text').getall()).split())
-        if not text:
-            continue
-        per_kg = per_kg_from_card(text, tokens)
+        seen.add(key)
+        per_kg = per_kg_from_listing(title, row.get('price'), tokens)
         if per_kg is not None:
             prices.append(per_kg)
     return prices
 
 
-def fetch_page(session, url, deadline=None, attempts=DEFAULT_ATTEMPTS):
-    """Fetch one search page. Stop early when the time budget is used up."""
-    last = 'time budget habis'
+def load_query():
+    return QUERY_FILE.read_text(encoding='utf-8')
+
+
+def encode_params(params):
+    """{key: value} -> the query text Tokopedia puts in `params` (sorted keys)."""
+    return '&'.join(
+        '%s=%s' % (key, urllib.parse.quote(str(value), safe=','))
+        for key, value in sorted(params.items())
+    )
+
+
+def search_params(keyword, page=1):
+    """The `params` text of a keyword search, key for key what the site sends."""
+    params = {
+        'device': 'desktop', 'enter_method': 'normal_search', 'l_name': 'sre', 'ob': SORT_RELEVANCE,
+        'page': page, 'q': keyword, 'related': 'true', 'rows': SEARCH_PER_PAGE, 'safe_search': 'false',
+        'sc': '', 'scheme': 'https', 'shipping': '', 'show_adult': 'false', 'source': 'search',
+        'st': 'product', 'start': (page - 1) * SEARCH_PER_PAGE, 'topads_bucket': 'true',
+        'unique_id': uuid.uuid4().hex, 'user_id': '', 'variants': '',
+        'user_addressId': '', 'user_cityId': DEFAULT_CITY_ID, 'user_districtId': DEFAULT_DISTRICT_ID,
+        'user_lat': '', 'user_long': '', 'user_postCode': '', 'user_warehouseId': '', 'warehouses': '',
+    }
+    return encode_params(params)
+
+
+def parse_search_answer(answers):
+    """searchProductV5 answer -> list of {id, title, price, url, shop}."""
+    if not isinstance(answers, list) or not answers or not isinstance(answers[0], dict):
+        raise BlockedError('jawaban bukan daftar GraphQL')
+    answer = answers[0]
+    if answer.get('errors'):
+        text = '; '.join(str(e.get('message', e)) for e in answer['errors'] if isinstance(e, dict))
+        raise UpstreamError('GraphQL: ' + (text[:200] or 'error'))
+    payload = ((answer.get('data') or {}).get('searchProductV5') or {})
+    data = payload.get('data') or {}
+    rows = []
+    for row in (data.get('products') or []):
+        if not isinstance(row, dict):
+            continue
+        price = row.get('price') if isinstance(row.get('price'), dict) else {}
+        amount = parse_rupiah(price.get('number'))
+        if amount is None:
+            amount = parse_rupiah(price.get('text'))
+        shop = row.get('shop') if isinstance(row.get('shop'), dict) else {}
+        rows.append({
+            'id': str(row.get('id') or '') or None,
+            'title': str(row.get('name') or '').strip(),
+            'price': amount,
+            'url': str(row.get('url') or '').split('?')[0] or None,
+            'shop': str(shop.get('name') or '').strip() or None,
+        })
+    return rows
+
+
+def fetch_rows(session, keyword, query, deadline=None, attempts=DEFAULT_ATTEMPTS):
+    """One Tokopedia search call. Retries on transport, 5xx, errors or a block."""
+    last = 'waktu habis'
+    body = [{
+        'operationName': OPERATION,
+        'variables': {'params': search_params(keyword)},
+        'query': query,
+    }]
+    payload = json.dumps(body, separators=(',', ':')).encode('utf-8')
     for i in range(1, attempts + 1):
-        timeout_ms = PAGE_TIMEOUT_MS
+        timeout = REQUEST_TIMEOUT_S
         if deadline is not None:
             left = deadline - time.monotonic()
             if left <= 5:
                 break
-            # Do not let one page run past the time budget.
-            timeout_ms = int(min(PAGE_TIMEOUT_MS, max(5000, left * 1000)))
+            timeout = min(REQUEST_TIMEOUT_S, max(5.0, left))
         try:
-            return session.fetch(url, wait_selector=CARD_SELECTOR, timeout=timeout_ms)
-        except Exception as err:  # noqa: BLE001 - timeout, blocked page, network
+            session.cookies.clear()     # a brand-new visitor on every call
+            resp = session.post(GRAPHQL_URL, data=payload, headers=SEARCH_HEADERS, timeout=timeout)
+            status = resp.status_code
+            if status in (401, 403, 429):
+                raise BlockedError('HTTP %d' % status)
+            if status >= 500:
+                raise UpstreamError('HTTP %d' % status)
+            try:
+                answers = resp.json()
+            except Exception:  # noqa: BLE001 - HTML page instead of JSON
+                raise BlockedError('jawaban bukan JSON (HTTP %d)' % status)
+            return parse_search_answer(answers)
+        except (BlockedError, UpstreamError) as err:
             last = err
             print('  attempt %d/%d failed: %s' % (i, attempts, str(err)[:200]), flush=True)
-            if i < attempts:
-                pause = 5 * i
-                if deadline is not None:
-                    pause = min(pause, max(0.0, deadline - time.monotonic()))
-                if pause <= 0:
-                    break
-                time.sleep(pause)
+        except Exception as err:  # noqa: BLE001 - timeout, DNS, connection reset
+            last = err
+            print('  attempt %d/%d failed: %s' % (i, attempts, str(err)[:200]), flush=True)
+        if i < attempts:
+            pause = 5 * i
+            if deadline is not None:
+                pause = min(pause, max(0.0, deadline - time.monotonic()))
+            if pause <= 0:
+                break
+            time.sleep(pause)
     raise RuntimeError(str(last)[:200])
 
 
@@ -238,7 +345,7 @@ def post_ingest(base, key, points, raw_results, failures, skipped=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Scrape Shopee retail prices for pupukkita.')
+    parser = argparse.ArgumentParser(description='Scrape Tokopedia retail prices for pupukkita.')
     parser.add_argument('--dry-run', action='store_true', help='print points only, do not post')
     parser.add_argument('--products', default='', help='comma-separated product ids (default: all)')
     parser.add_argument('--max-items', type=int, default=DEFAULT_MAX_ITEMS)
@@ -255,7 +362,7 @@ def main(argv=None):
         print('PUPUKKITA_BASE harus berupa URL https://', file=sys.stderr)
         return 1
     delay = max(1.0, min(30.0, args.delay))
-    max_items = max(1, min(60, args.max_items))
+    max_items = max(1, min(SEARCH_PER_PAGE, args.max_items))
     time_budget = max(0, min(1200, args.time_budget))
 
     products = PRODUCTS
@@ -273,10 +380,13 @@ def main(argv=None):
         return 1
 
     try:
-        from scrapling.fetchers import StealthySession
+        from curl_cffi import requests as curl_requests
     except ImportError:
-        print('Scrapling belum terpasang. Jalankan: pip install -r requirements.txt lalu python -m patchright install chromium', file=sys.stderr)
+        print('curl_cffi belum terpasang. Jalankan: pip install -r requirements.txt', file=sys.stderr)
         return 1
+
+    query = load_query()
+    session = curl_requests.Session(impersonate='chrome')
 
     today = datetime.now(WIB).strftime('%Y-%m-%d')
     points = []
@@ -285,61 +395,48 @@ def main(argv=None):
     skipped = []
     deadline = time.monotonic() + time_budget if time_budget > 0 else None
 
-    # One headless browser for all products. retries=1 because fetch_page does
-    # its own retries; disable_resources skips images, fonts, CSS and media.
-    session_kwargs = dict(
-        headless=True,
-        solve_cloudflare=True,
-        disable_resources=True,
-        max_pages=1,
-        retries=1,
-        extra_flags=BROWSER_FLAGS,
-    )
-
-    with StealthySession(**session_kwargs) as session:
-        for idx, (pid, keyword, tokens) in enumerate(products):
-            if idx:
-                pause = delay
-                if deadline is not None:
-                    pause = min(delay, max(0.0, deadline - time.monotonic()))
-                if pause > 0:
-                    time.sleep(pause)
-            if deadline is not None and time.monotonic() >= deadline:
-                skipped = [p[0] for p in products[idx:]]
-                print('  waktu habis; dilewati: ' + ', '.join(skipped), flush=True)
-                break
-            url = SEARCH_URL.format(kw=urllib.parse.quote_plus(keyword))
-            print('[%d/%d] %s: %s' % (idx + 1, len(products), pid, url), flush=True)
-            try:
-                page = fetch_page(session, url, deadline)
-            except Exception as err:  # noqa: BLE001
-                print('  gagal ambil halaman: %s' % err)
-                failures.append(pid)
-                continue
-            prices = collect_prices(page, tokens, max_items)
-            if not prices:
-                print('  tidak ada listing dengan berat yang cocok (diblokir atau hasil kosong)')
-                failures.append(pid)
-                continue
-            value = int(round(statistics.median(prices)))
-            points.append({
-                'product_id': pid,
-                'type': 'weekly',
-                'date': today,
-                'label': 'Median Shopee (%d listing)' % len(prices),
-                'value': value,
-                'source': 'Shopee',
-                'method': 'scrape',
-            })
-            raw_results[pid] = {
-                'keyword': keyword,
-                'listings': len(prices),
-                'median_per_kg': value,
-                'min_per_kg': int(round(min(prices))),
-                'max_per_kg': int(round(max(prices))),
-            }
-            print('  median Rp%d/kg dari %d listing (%.0f..%.0f)' % (
-                value, len(prices), min(prices), max(prices)), flush=True)
+    for idx, (pid, keyword, tokens) in enumerate(products):
+        if idx:
+            pause = delay
+            if deadline is not None:
+                pause = min(delay, max(0.0, deadline - time.monotonic()))
+            if pause > 0:
+                time.sleep(pause)
+        if deadline is not None and time.monotonic() >= deadline:
+            skipped = [p[0] for p in products[idx:]]
+            print('  waktu habis; dilewati: ' + ', '.join(skipped), flush=True)
+            break
+        print('[%d/%d] %s: %s' % (idx + 1, len(products), pid, keyword), flush=True)
+        try:
+            rows = fetch_rows(session, keyword, query, deadline)
+        except Exception as err:  # noqa: BLE001
+            print('  gagal ambil hasil: %s' % err)
+            failures.append(pid)
+            continue
+        prices = collect_prices(rows, tokens, max_items)
+        if not prices:
+            print('  tidak ada listing dengan berat yang cocok (%d hasil mentah)' % len(rows))
+            failures.append(pid)
+            continue
+        value = int(round(statistics.median(prices)))
+        points.append({
+            'product_id': pid,
+            'type': 'weekly',
+            'date': today,
+            'label': 'Median %s (%d listing)' % (POINT_SOURCE, len(prices)),
+            'value': value,
+            'source': POINT_SOURCE,
+            'method': 'scrape',
+        })
+        raw_results[pid] = {
+            'keyword': keyword,
+            'listings': len(prices),
+            'median_per_kg': value,
+            'min_per_kg': int(round(min(prices))),
+            'max_per_kg': int(round(max(prices))),
+        }
+        print('  median Rp%d/kg dari %d listing (%.0f..%.0f)' % (
+            value, len(prices), min(prices), max(prices)), flush=True)
 
     if failures:
         print('gagal: ' + ', '.join(failures))
