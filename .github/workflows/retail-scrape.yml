@@ -1,0 +1,108 @@
+name: Retail prices (Shopee)
+
+# Weekly Shopee scrape + poll for the admin button trigger.
+# Target runner: ubuntu-slim (1 CPU, 5 GB RAM, 14 GB disk, x64, 15 min hard limit).
+# Secrets: PUPUKKITA_ADMIN_KEY (ingest key). Optional variable: PUPUKKITA_BASE.
+
+on:
+  schedule:
+    - cron: '10 23 * * 0'   # Monday 06:10 WIB (Sunday 23:10 UTC)
+    - cron: '*/10 * * * *'  # check the admin button flag (best effort; GitHub may delay it)
+  workflow_dispatch:
+    inputs:
+      products:
+        description: 'Comma-separated product ids (empty = all 16)'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Print points only, do not post to /api/ingest'
+        type: boolean
+        default: false
+
+concurrency:
+  group: retail-scrape
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  retail:
+    runs-on: ubuntu-slim
+    timeout-minutes: 15   # hard limit of the ubuntu-slim runner
+    env:
+      PUPUKKITA_BASE: ${{ vars.PUPUKKITA_BASE || 'https://www.pupukkita.web.id' }}
+      PUPUKKITA_ADMIN_KEY: ${{ secrets.PUPUKKITA_ADMIN_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check trigger
+        id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          set -euo pipefail
+          run=true
+          if [ "$EVENT" = "schedule" ] && [ "$SCHEDULE" = "*/10 * * * *" ]; then
+            if [ -z "${PUPUKKITA_ADMIN_KEY:-}" ]; then
+              echo "::error::Secret PUPUKKITA_ADMIN_KEY is not set"
+              exit 1
+            fi
+            resp=$(curl -fsS --max-time 20 --retry 2 --retry-delay 3 \
+              -H "x-admin-key: $PUPUKKITA_ADMIN_KEY" \
+              "$PUPUKKITA_BASE/api/scrape/trigger")
+            echo "trigger: $resp"
+            run=$(printf '%s' "$resp" | jq -r '.run // false')
+          elif [ -n "${PUPUKKITA_ADMIN_KEY:-}" ]; then
+            # Weekly or manual run: clear a pending button flag so it does not run twice.
+            curl -fsS --max-time 20 -H "x-admin-key: $PUPUKKITA_ADMIN_KEY" \
+              "$PUPUKKITA_BASE/api/scrape/trigger" >/dev/null || true
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - name: Nothing to do
+        if: steps.gate.outputs.run != 'true'
+        run: echo "No admin request. Nothing to do."
+
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.run == 'true'
+        with:
+          python-version: '3.12'
+
+      - name: Cache pip
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          restore-keys: pip-${{ runner.os }}-
+
+      - name: Cache Playwright browser
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ms-playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          restore-keys: ms-playwright-${{ runner.os }}-
+
+      - name: Install Scrapling and Chromium
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet -r requirements.txt
+          # Chromium needs system libs that ubuntu-slim does not ship.
+          sudo env "PATH=$PATH" python -m patchright install-deps chromium
+          python -m patchright install chromium
+
+      - name: Run retail scraper
+        if: steps.gate.outputs.run == 'true'
+        env:
+          PRODUCTS: ${{ inputs.products }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(--time-budget 480 --max-items 30)
+          if [ -n "$PRODUCTS" ]; then args+=(--products "$PRODUCTS"); fi
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          python -u retail_scrape.py "${args[@]}"
