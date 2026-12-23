@@ -1,3 +1,3 @@
 # Python deps for retail_scrape.py (GitHub Actions + local runs).
-# Pinned so the Playwright browser cache key stays stable between runs.
-scrapling[fetchers]==0.5.4
+# 0.16.x connects from home ISPs where 0.17.x resets the TLS handshake.
+curl_cffi==0.16.3

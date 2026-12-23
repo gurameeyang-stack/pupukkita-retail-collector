@@ -1,7 +1,8 @@
-name: Retail prices (Shopee)
+name: Retail prices (Tokopedia)
 
-# Weekly Shopee scrape + poll for the admin button trigger.
+# Weekly Tokopedia scrape + poll for the admin button trigger.
 # Target runner: ubuntu-slim (1 CPU, 5 GB RAM, 14 GB disk, x64, 15 min hard limit).
+# No browser and no paid service: plain HTTPS calls with curl_cffi.
 # Secrets: PUPUKKITA_ADMIN_KEY (ingest key). Optional variable: PUPUKKITA_BASE.
 
 on:
@@ -82,22 +83,11 @@ jobs:
           key: pip-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
           restore-keys: pip-${{ runner.os }}-
 
-      - name: Cache Playwright browser
-        if: steps.gate.outputs.run == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: ms-playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
-          restore-keys: ms-playwright-${{ runner.os }}-
-
-      - name: Install Scrapling and Chromium
+      - name: Install Python deps
         if: steps.gate.outputs.run == 'true'
         run: |
           set -euo pipefail
           python -m pip install --quiet -r requirements.txt
-          # Chromium needs system libs that ubuntu-slim does not ship.
-          sudo env "PATH=$PATH" python -m patchright install-deps chromium
-          python -m patchright install chromium
 
       - name: Run retail scraper
         if: steps.gate.outputs.run == 'true'
