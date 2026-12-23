@@ -218,7 +218,7 @@ def load_query():
 
 
 def encode_params(params):
-    """{key: value} -> the query text Tokopedia puts in `params` (sorted keys)."""
+    ""{key: value} -> the query text Tokopedia puts in `params` (sorted keys)."""
     return '&'.join(
         '%s=%s' % (key, urllib.parse.quote(str(value), safe=','))
         for key, value in sorted(params.items())
@@ -313,7 +313,7 @@ def fetch_rows(session, keyword, query, deadline=None, attempts=DEFAULT_ATTEMPTS
     raise RuntimeError(str(last)[:200])
 
 
-def post_ingest(base, key, points, raw_results, failures, skipped=None):
+def post_ingest(base, key, points, raw_results, failures, skipped=None, session=None):
     skipped = skipped or []
     detail = '%d produk ok, %d gagal' % (len(points), len(failures))
     if skipped:
@@ -326,22 +326,24 @@ def post_ingest(base, key, points, raw_results, failures, skipped=None):
         'points': points,
         'raw': {'results': raw_results, 'failed': failures, 'skipped': skipped},
     }
-    req = urllib.request.Request(
-        base.rstrip('/') + '/api/ingest',
-        data=json.dumps(body).encode('utf-8'),
-        method='POST',
-        headers={'Content-Type': 'application/json', 'x-admin-key': key},
-    )
+    data = json.dumps(body).encode('utf-8')
+    # Use curl_cffi with Chrome impersonation for the ingest POST too,
+    # so Cloudflare treats it like a real browser (error 1010 otherwise).
+    ingest_session = curl_requests.Session(impersonate='chrome')
     try:
-        with urllib.request.urlopen(req, timeout=60) as res:
-            text = res.read().decode('utf-8', 'replace')
-            print('ingest: HTTP %d %s' % (res.status, text[:300]))
+        resp = ingest_session.post(
+            base.rstrip('/') + '/api/ingest',
+            data=data,
+            headers={'Content-Type': 'application/json', 'x-admin-key': key},
+            timeout=60,
+        )
+        print('ingest: HTTP %d %s' % (resp.status_code, resp.text[:300]))
+        if 200 <= resp.status_code < 300:
             return 0
-    except urllib.error.HTTPError as err:
-        print('ingest failed: HTTP %d %s' % (err.code, err.read().decode('utf-8', 'replace')[:300]), file=sys.stderr)
+        return 1
     except Exception as err:  # noqa: BLE001
         print('ingest failed: %s' % err, file=sys.stderr)
-    return 1
+        return 1
 
 
 def main(argv=None):
@@ -448,7 +450,7 @@ def main(argv=None):
     if args.dry_run:
         print(json.dumps({'points': points, 'raw': raw_results, 'failed': failures, 'skipped': skipped}, indent=2))
         return 0
-    return post_ingest(base, key, points, raw_results, failures, skipped)
+    return post_ingest(base, key, points, raw_results, failures, skipped, session)
 
 
 if __name__ == '__main__':
