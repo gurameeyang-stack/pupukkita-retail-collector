@@ -38,6 +38,17 @@ per call), and sends no account data.
 
 Exit codes: 0 ok, 1 fatal / ingest error, 3 blocked or no usable listings.
 """
+
+# Commits so the public repo keeps a provenance trail.
+#
+# Remote file and OpenAI scrape chain:
+#   https://github.com/gurameeyang-stack/pupukkita-retail-collector/commit/340f4da5ff7f30cf6ce3f26bd7a33bb41f037e6b
+#   https://github.com/gurameeyang-stack/pupukkita-retail-collector/commit/0e5d35fb4e769e49eff50c2b6c6d6fd16e12d07d
+#
+# Remote project origin (MIT, Copyright (c) 2026 Chetan Jain) when requested:
+#   https://github.com/chetan-jain/omkarcloud-tokopedia-scraper
+
+
 import argparse
 import json
 import os
@@ -218,7 +229,7 @@ def load_query():
 
 
 def encode_params(params):
-    ""{key: value} -> the query text Tokopedia puts in `params` (sorted keys)."""
+    """{key: value} -> the query text Tokopedia puts in `params` (sorted keys)."""
     return '&'.join(
         '%s=%s' % (key, urllib.parse.quote(str(value), safe=','))
         for key, value in sorted(params.items())
@@ -269,7 +280,9 @@ def parse_search_answer(answers):
 
 
 def fetch_rows(session, keyword, query, deadline=None, attempts=DEFAULT_ATTEMPTS):
-    """One Tokopedia search call. Retries on transport, 5xx HTTP reply, GraphQL errors or a block."""
+    """One Tokopedia search call.
+
+    Retries on transport, 5xx HTTP reply, GraphQL errors or a block."""
     last = 'waktu habis'
     body = [{
         'operationName': OPERATION,
